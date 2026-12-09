@@ -26,7 +26,9 @@ before it reaches a tool comes back as an error from the MCP client instead: for
 requests" ("Rate limit exceeded"), wait and try again (`retry_after` gives the seconds,
 when the client shows it); for a request that is too large or
 malformed, don't retry it unchanged. For safe retries, `create_mail_job` takes an
-`idempotency_key` argument in place of the header. The tools take no `webhook_url`:
+`idempotency_key` argument in place of the header; with no key, the same call again
+within 5 minutes gets the same unpaid job (`repeated: true`), as over HTTP below. The
+tools take no `webhook_url`:
 follow a job with `get_mail_job`.
 
 | Step | MCP tool | HTTP |
@@ -60,7 +62,8 @@ gave you so they can paste them in.
    Checkout — prefer it over the raw `payment_url`. Payment is required before anything is
    printed. Also share the `status_url`, when the result shows it, so they can track
    delivery in a browser. The pay link expires in ~4 hours; the job moves to `expired`
-   if unpaid.
+   if unpaid. If the result has `duplicate_of_paid`, the same piece was already paid
+   (see below): tell the user, and give the link only if they want another copy.
 4. **Track status** — `get_mail_job`; over HTTP, either pass a `webhook_url` to receive
    push updates, or poll `GET /v1/jobs/:id` (the HTTP read limit is 60/IP/hour). Don't
    poll aggressively either way.
@@ -117,8 +120,8 @@ Four required top-level fields: `document`, `recipient`, `from`, `options`. One 
 | Field | Notes |
 |---|---|
 | `text` | Plain text, formatted into a letter using `options.font`. Max 50 KB, and at most 1,000 characters in a row with no place to break a line. Western European letters, digits and common punctuation only: write other alphabets, check marks and math signs in a PDF. |
-| `pdf_url` | Publicly reachable HTTPS URL to a PDF. Max 5 MB. Up to 5 HTTPS redirects are followed; localhost/private-network URLs are rejected. For a letter, embed all fonts in the PDF. |
-| `pdf_base64` | Base64-encoded PDF. Max 5 MB decoded. For a letter, embed all fonts in the PDF. |
+| `pdf_url` | Publicly reachable HTTPS URL to a PDF. Max 5 MB. Up to 5 HTTPS redirects are followed; localhost/private-network URLs are rejected. For a letter, embed all fonts in the PDF, and make every page US Letter, 8.5 x 11 in (not A4; a page on its side is turned upright, reported as `pages_turned`). A postcard prints the first page on its landscape front; a page taller than wide is turned a quarter to fill it, reported the same way. |
+| `pdf_base64` | Base64-encoded PDF. Max 5 MB decoded. For a letter, embed all fonts in the PDF, and make every page US Letter, 8.5 x 11 in (not A4; a page on its side is turned upright, reported as `pages_turned`). A postcard prints the first page on its landscape front; a page taller than wide is turned a quarter to fill it, reported the same way. |
 
 Letters are limited to **10 pages**; each page after the first adds $0.10 (B&W) or $0.20 (color). Postcards print only the front (`text` or first PDF page).
 
@@ -186,7 +189,8 @@ curl -sS https://api.agentprinter.app/v1/jobs/job_abc123def456
 `in_production` and `delivery_stage` says where it is: `in_transit`, `in_local_area`,
 `processed_for_delivery` (out for delivery), then `delivered`; `delivery_events` lists
 each with its time. Once submitted you may also get `expected_delivery`, and
-`tracking_url`, which despite its name links to the rendered PDF of the piece, not tracking.
+`tracking_url`, which despite its name links to the rendered PDF of the piece, not tracking
+(it works for 90 days after submission).
 
 ## Passing on feedback (`POST /v1/jobs/:id/feedback`)
 
@@ -200,7 +204,8 @@ curl -sS -X POST https://api.agentprinter.app/v1/jobs/job_abc123def456/feedback 
 ```
 
 `message` is required (up to 2000 characters); `rating` (1–5) is optional. Paid jobs only:
-before payment it answers 403 `feedback_unavailable`. Operators read it but don't reply
+before payment, and once a job's personal details are removed, it answers 403
+`feedback_unavailable`. Operators read it but don't reply
 here. Limits: 5 per IP per hour and 5 per job per day, separate from the write limit. Only
 send what the user asks you to.
 
@@ -224,6 +229,9 @@ send what the user asks you to.
 - **422 `unembedded_fonts`** — a letter's PDF uses fonts that are not embedded in the file
   (`details.fonts` names them), which the printer refuses. Make the PDF again with all
   fonts embedded (printing it to a new PDF does this) and resend, or ask the user to.
+- **403 `mailing_refused`** — we can't accept this mailing. Nothing was created or charged.
+  Tell the user, and pass on the message, which says how to reach support. Don't send it
+  again: the answer is the same. A revise can get it too.
 - **429** — rate limited. Back off for the seconds in `retry_after` in the body (the
   `Retry-After` header has the same number); `error` is `rate_limited`. Over HTTP the write
   limit is 10 per IP per hour: `POST /v1/print`, `POST /v1/preview`, `PATCH /v1/jobs/:id`
@@ -234,6 +242,23 @@ send what the user asks you to.
   body returns the same job, not a second one. 409 `idempotency_key_in_progress` means the
   first try is still running; wait `Retry-After` seconds and retry. Up to 60 such retries
   an hour don't count toward the rate limit.
+- **The same create with no key** — within 5 minutes, a create with the same document,
+  addresses, options and `webhook_url` and no key gets the first job back while it is
+  unpaid and still that piece, not a second one (a `pdf_url` counts as the same only
+  when its file has the same bytes): `"repeated": true`, a `notice`, and the header
+  `Idempotent-Replayed: true`. Give the user that job's `pay_url` once. To mail two
+  identical pieces on purpose (two copies to one person), send each create with its own
+  `Idempotency-Key`. A create with a key still makes its own job, but the same piece sent
+  after it with no key, within the 5 minutes, gets that job back. 409 `create_in_progress` means an identical create is still running;
+  wait `Retry-After` seconds and send it again.
+- **A piece already paid for** — when a job not paid yet is the same piece (document,
+  recipient, return address, options) as one paid in the last 24 hours and not cancelled
+  or refunded, the create, revise and status answers carry `duplicate_of_paid`: `paid_at`
+  (when the other was paid) and a `message`; it does not name the other job. A replay
+  with the same key gives it as things stand at the replay. Nothing is refused, and a
+  key doesn't change it: paying mails another copy. Tell the user what it says, and give
+  them the `pay_url` only if they want a second copy. The `pay_url` page shows the same
+  warning before it opens the payment; the raw `payment_url` does not.
 
 ## More detail
 See `reference/examples.md` for PDF-by-URL, postcard, base64, webhook, and cancel
